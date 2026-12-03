@@ -1,0 +1,13 @@
+.git/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+out/
+cache/
+*.control-vector.gguf
+*.control-vector.json
+.env
+.env.*
+*.log

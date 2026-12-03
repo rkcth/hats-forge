@@ -1,0 +1,973 @@
+"""Single-file portable ``.hats`` v1.0 control-vector bundle codec.
+
+Combines the UTF-8 JSON manifest (full HATS / CAST v3+ schema) and 64-byte aligned
+row-major binary tensors into one self-verifying file:
+
+    [64 B HatsHeader]
+    [UTF-8 JSON Manifest] [pad -> 8 B]
+    [T * 128 B HatsTensorDesc table] [pad -> 64 B]
+    [64-byte aligned tensor payload blob] [pad -> 64 B]
+    [64 B HatsFooter (with whole-file SHA-256)]
+
+Pure Python + NumPy (zero extra runtime dependencies). A standalone ``.hats`` file
+is byte-for-byte identical to a ``HATS`` section embedded inside an ``.omni`` file.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import re
+import struct
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+import numpy as np
+
+from hats_forge.gguf_io import read_gguf
+
+# ---- Wire format constants ----
+HATS_MAGIC = b"HATS\x00\x00\x00\x01"
+HATS_FOOTER_MAGIC = b"HATSFTR\x01"
+HATS_FORMAT_MAJOR = 1
+HATS_FORMAT_MINOR = 0
+HATS_FORMAT_VERSION = f"{HATS_FORMAT_MAJOR}.{HATS_FORMAT_MINOR}"
+
+HATS_HEADER_STRUCT = struct.Struct("<8sHHIIIQQQQQ")
+HATS_TENSOR_DESC_STRUCT = struct.Struct("<64sHHI4QQQQ")
+HATS_FOOTER_STRUCT = struct.Struct("<8sII32sQQ")
+
+HATS_HEADER_SIZE = HATS_HEADER_STRUCT.size  # 64
+HATS_TENSOR_DESC_SIZE = HATS_TENSOR_DESC_STRUCT.size  # 128
+HATS_FOOTER_SIZE = HATS_FOOTER_STRUCT.size  # 64
+HATS_TENSOR_ALIGN = 64
+
+assert HATS_HEADER_SIZE == 64
+assert HATS_TENSOR_DESC_SIZE == 128
+assert HATS_FOOTER_SIZE == 64
+
+# ---- Header capability flags ----
+HATS_FLAG_PER_STREAM = 1 << 0
+HATS_FLAG_HAS_OOD = 1 << 1
+HATS_FLAG_HAS_TOKEN_GATES = 1 << 2
+HATS_FLAG_HAS_CONDITIONAL = 1 << 3
+HATS_FLAG_HAS_THINK_EXIT = 1 << 4
+HATS_FLAG_HAS_TTC_ROUTE_N = 1 << 5
+
+# ---- Tensor dtype enum ----
+HATS_DTYPE_F32 = 0
+HATS_DTYPE_F16 = 1
+HATS_DTYPE_BF16 = 2
+HATS_DTYPE_F64 = 3
+HATS_DTYPE_I32 = 4
+HATS_DTYPE_I64 = 5
+HATS_DTYPE_U8 = 6
+
+HATS_DTYPE_NAMES: Dict[int, str] = {
+    HATS_DTYPE_F32: "f32",
+    HATS_DTYPE_F16: "f16",
+    HATS_DTYPE_BF16: "bf16",
+    HATS_DTYPE_F64: "f64",
+    HATS_DTYPE_I32: "i32",
+    HATS_DTYPE_I64: "i64",
+    HATS_DTYPE_U8: "u8",
+}
+
+HATS_DTYPE_ITEMSIZE: Dict[int, int] = {
+    HATS_DTYPE_F32: 4,
+    HATS_DTYPE_F16: 2,
+    HATS_DTYPE_BF16: 2,
+    HATS_DTYPE_F64: 8,
+    HATS_DTYPE_I32: 4,
+    HATS_DTYPE_I64: 8,
+    HATS_DTYPE_U8: 1,
+}
+
+_HATS_DTYPE_TO_NP: Dict[int, Any] = {
+    HATS_DTYPE_F32: np.float32,
+    HATS_DTYPE_F16: np.float16,
+    HATS_DTYPE_BF16: np.uint16,  # Raw little-endian bfloat16 bit representation
+    HATS_DTYPE_F64: np.float64,
+    HATS_DTYPE_I32: np.int32,
+    HATS_DTYPE_I64: np.int64,
+    HATS_DTYPE_U8: np.uint8,
+}
+
+_NP_DTYPE_TO_HATS: Dict[np.dtype[Any], int] = {
+    np.dtype(np.float32): HATS_DTYPE_F32,
+    np.dtype(np.float16): HATS_DTYPE_F16,
+    np.dtype(np.float64): HATS_DTYPE_F64,
+    np.dtype(np.int32): HATS_DTYPE_I32,
+    np.dtype(np.int64): HATS_DTYPE_I64,
+    np.dtype(np.uint8): HATS_DTYPE_U8,
+}
+
+_VALID_EFFORT_KEYS = frozenset({"low", "medium", "high", "xhigh"})
+
+# Canonical versioned filename regex: <stem>-v<N>.(hats|omni), N >= 1 without leading zeros
+_VERSIONED_NAME_RE = re.compile(r"^(?P<stem>.+)-v(?P<version>[1-9][0-9]*)(?P<ext>\.(?:hats|omni))$")
+_TRAILING_VERSION_RE = re.compile(r"-v[1-9][0-9]*$")
+
+
+def align_up(offset: int, alignment: int) -> int:
+    """Round ``offset`` up to the next multiple of power-of-two ``alignment``."""
+    if alignment <= 0 or (alignment & (alignment - 1)) != 0:
+        raise ValueError(f"alignment must be a positive power of two, got {alignment}")
+    rem = offset % alignment
+    return offset if rem == 0 else offset + (alignment - rem)
+
+
+def strip_artifact_stem(name_or_path: str | Path) -> str:
+    """Normalize a path or stem by removing known extensions and trailing ``-v<N>``."""
+    base = Path(name_or_path).name
+    for suffix in (
+        ".control-vector.gguf",
+        ".control-vector.json",
+        ".hats",
+        ".omni",
+        ".rad",
+        ".gguf",
+        ".json",
+    ):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    base = _TRAILING_VERSION_RE.sub("", base)
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", base).strip("-._")
+    return cleaned or "model"
+
+
+def canonical_hats_filename(stem: str, version: int = 1) -> str:
+    """Build canonical ``<stem>-v<N>.hats`` filename (monotonic integer ``version >= 1``)."""
+    ver = int(version)
+    if ver < 1 or ver > 0xFFFFFFFF:
+        raise ValueError(f"artifact_version must be in [1, 2^32-1], got {version}")
+    clean = strip_artifact_stem(stem)
+    return f"{clean}-v{ver}.hats"
+
+
+def parse_versioned_filename(path: str | Path) -> Tuple[str, Optional[int], str]:
+    """Parse ``<stem>-v<N>.<ext>`` returning ``(stem, version_or_none, ext)``."""
+    p = Path(path)
+    m = _VERSIONED_NAME_RE.match(p.name)
+    if m is not None:
+        return m.group("stem"), int(m.group("version")), m.group("ext")
+    ext = p.suffix.lower()
+    return strip_artifact_stem(p.name), None, ext
+
+
+def bump_version_filename(
+    path: str | Path,
+    *,
+    new_version: Optional[int] = None,
+    default_ext: Optional[str] = None,
+) -> Path:
+    """Return sibling path with bumped ``-v<N>`` version suffix."""
+    p = Path(path)
+    stem, cur_ver, ext = parse_versioned_filename(p)
+    use_ext = ext if ext in (".hats", ".omni") else (default_ext or ext or ".hats")
+    if not use_ext.startswith("."):
+        use_ext = "." + use_ext
+    target_ver = int(new_version) if new_version is not None else ((cur_ver + 1) if cur_ver is not None else 2)
+    if target_ver < 1 or target_ver > 0xFFFFFFFF:
+        raise ValueError(f"new_version must be in [1, 2^32-1], got {target_ver}")
+    return p.with_name(f"{stem}-v{target_ver}{use_ext}")
+
+
+@dataclass(frozen=True)
+class HatsHeader:
+    """Parsed 64-byte ``.hats`` v1.0 binary header."""
+
+    format_major: int
+    format_minor: int
+    artifact_version: int
+    flags: int
+    tensor_count: int
+    manifest_offset: int
+    manifest_size: int
+    tensor_table_offset: int
+    data_offset: int
+    total_size: int
+
+    @property
+    def format_version(self) -> str:
+        return f"{self.format_major}.{self.format_minor}"
+
+
+@dataclass(frozen=True)
+class HatsFooter:
+    """Parsed 64-byte ``.hats`` v1.0 integrity footer."""
+
+    artifact_version: int
+    flags: int
+    content_sha256: bytes
+    total_size: int
+
+    @property
+    def sha256_hex(self) -> str:
+        return self.content_sha256.hex()
+
+
+@dataclass(frozen=True)
+class HatsTensorRecord:
+    """Parsed tensor descriptor + row-major NumPy array from a ``.hats`` bundle."""
+
+    name: str
+    dtype: int
+    shape: Tuple[int, ...]
+    data_offset: int
+    byte_size: int
+    data: np.ndarray
+
+    @property
+    def dtype_name(self) -> str:
+        return HATS_DTYPE_NAMES.get(self.dtype, f"unknown({self.dtype})")
+
+
+@dataclass(frozen=True)
+class HatsBundle:
+    """In-memory representation of a parsed ``.hats`` v1.0 single-file bundle."""
+
+    header: HatsHeader
+    footer: HatsFooter
+    manifest: Dict[str, Any]
+    tensors: Dict[str, HatsTensorRecord]
+
+
+def _derive_flags(manifest: Mapping[str, Any], tensor_names: Mapping[str, Any]) -> int:
+    flags = 0
+    if bool(manifest.get("per_stream", False)) or int(manifest.get("hc_streams", 1)) > 1:
+        flags |= HATS_FLAG_PER_STREAM
+    if "router.ood_basis" in tensor_names or "router.ood_whiten" in tensor_names:
+        flags |= HATS_FLAG_HAS_OOD
+    if any(k.startswith("tgate.") or k.startswith("gate.") for k in tensor_names):
+        flags |= HATS_FLAG_HAS_TOKEN_GATES
+    auto_ref = manifest.get("auto_refusal")
+    has_embedded_ref = isinstance(auto_ref, Mapping) and bool(auto_ref.get("enabled", False))
+    if (
+        has_embedded_ref
+        or "refusal.condition.w" in tensor_names
+        or "refusal.condition.mu" in tensor_names
+        or "condition.w" in tensor_names
+        or "condition.mu" in tensor_names
+        or manifest.get("condition_layer") is not None
+    ):
+        flags |= HATS_FLAG_HAS_CONDITIONAL
+    cast = manifest.get("cast")
+    if isinstance(cast, Mapping):
+        te = cast.get("think_exit")
+        te_eff = cast.get("think_exit_by_effort")
+        if (isinstance(te, Mapping) and bool(te.get("enabled", False))) or (
+            isinstance(te_eff, Mapping) and len(te_eff) > 0
+        ):
+            flags |= HATS_FLAG_HAS_THINK_EXIT
+        trn = cast.get("ttc_route_n")
+        if isinstance(trn, list) and any(int(x) > 1 for x in trn):
+            flags |= HATS_FLAG_HAS_TTC_ROUTE_N
+    return flags
+
+
+def _normalize_tensor_input(
+    name: str,
+    value: np.ndarray | Tuple[np.ndarray, int],
+) -> Tuple[np.ndarray, int]:
+    """Return ``(contiguous_ndarray, hats_dtype_code)`` with strict finiteness checks."""
+    if isinstance(value, tuple) and len(value) == 2:
+        arr_raw, explicit_dtype = value
+        hats_dtype = int(explicit_dtype)
+        np_dt = _HATS_DTYPE_TO_NP.get(hats_dtype)
+        if np_dt is None:
+            raise ValueError(f"Unsupported explicit HATS dtype {hats_dtype} for tensor '{name}'")
+        arr = np.ascontiguousarray(arr_raw, dtype=np_dt)
+    else:
+        arr = np.ascontiguousarray(value)
+        hats_dtype = _NP_DTYPE_TO_HATS.get(arr.dtype, -1)
+        if hats_dtype < 0:
+            raise ValueError(f"Unsupported NumPy dtype {arr.dtype} for HATS tensor '{name}'")
+
+    if arr.ndim < 1 or arr.ndim > 4:
+        raise ValueError(f"Tensor '{name}' must be 1D..4D, got shape {arr.shape}")
+    if any(d <= 0 for d in arr.shape):
+        raise ValueError(f"Tensor '{name}' has non-positive dimension in shape {arr.shape}")
+
+    if hats_dtype in (HATS_DTYPE_F32, HATS_DTYPE_F16, HATS_DTYPE_F64):
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"Tensor '{name}' contains non-finite (NaN/Inf) values")
+    elif hats_dtype == HATS_DTYPE_BF16:
+        # Exponent bits all 1 (0x7F80) indicates Inf or NaN in IEEE bfloat16
+        if np.any((arr & np.uint16(0x7F80)) == np.uint16(0x7F80)):
+            raise ValueError(f"BF16 tensor '{name}' contains non-finite (NaN/Inf) values")
+
+    if name in ("router.ood_whiten", "router.ood_inv_std"):
+        if hats_dtype in (HATS_DTYPE_F32, HATS_DTYPE_F16, HATS_DTYPE_F64) and np.any(arr <= 0.0):
+            raise ValueError(f"Tensor '{name}' must be strictly positive (> 0)")
+
+    return arr, hats_dtype
+
+
+def serialize_hats(
+    manifest: Mapping[str, Any],
+    tensors: Mapping[str, np.ndarray | Tuple[np.ndarray, int]],
+    *,
+    artifact_version: int = 1,
+    artifact_semver: Optional[str] = None,
+    flags: Optional[int] = None,
+) -> bytes:
+    """Serialize a manifest dict + named tensors into exact ``.hats`` v1.0 wire bytes."""
+    ver = int(artifact_version)
+    if ver < 1 or ver > 0xFFFFFFFF:
+        raise ValueError(f"artifact_version must be in [1, 2^32-1], got {artifact_version}")
+    if not isinstance(manifest, Mapping):
+        raise TypeError("manifest must be a mapping")
+
+    norm_manifest: Dict[str, Any] = copy.deepcopy(dict(manifest))
+    norm_manifest["format"] = "hats"
+    norm_manifest["format_version"] = HATS_FORMAT_VERSION
+    norm_manifest["artifact_version"] = ver
+    if artifact_semver is not None:
+        norm_manifest["artifact_semver"] = str(artifact_semver)
+
+    # Validate & prepare tensors deterministically in insertion order
+    prepared: List[Tuple[str, bytes, int, Tuple[int, ...], bytes]] = []
+    seen_names: set[str] = set()
+    for tname, tval in tensors.items():
+        if not tname or not isinstance(tname, str):
+            raise ValueError(f"Invalid tensor name: {tname!r}")
+        if tname in seen_names:
+            raise ValueError(f"Duplicate tensor name: {tname!r}")
+        name_bytes = tname.encode("utf-8")
+        if len(name_bytes) > 63:
+            raise ValueError(f"Tensor name '{tname}' exceeds 63 UTF-8 bytes ({len(name_bytes)})")
+        if b"\x00" in name_bytes:
+            raise ValueError(f"Tensor name '{tname}' must not contain NUL bytes")
+        arr, hats_dtype = _normalize_tensor_input(tname, tval)
+        raw_tensor = arr.tobytes(order="C")
+        seen_names.add(tname)
+        prepared.append((tname, name_bytes, hats_dtype, tuple(int(d) for d in arr.shape), raw_tensor))
+
+    eff_flags = _derive_flags(norm_manifest, seen_names) if flags is None else int(flags)
+    if eff_flags < 0 or eff_flags > 0xFFFFFFFF:
+        raise ValueError(f"flags must fit in uint32, got {eff_flags}")
+
+    manifest_bytes = json.dumps(norm_manifest, indent=2, sort_keys=False).encode("utf-8")
+    manifest_offset = HATS_HEADER_SIZE
+    manifest_size = len(manifest_bytes)
+    tensor_table_offset = align_up(manifest_offset + manifest_size, 8)
+    tensor_table_size = len(prepared) * HATS_TENSOR_DESC_SIZE
+    data_offset = align_up(tensor_table_offset + tensor_table_size, HATS_TENSOR_ALIGN)
+
+    # Lay out each tensor at a 64-byte aligned absolute offset
+    cur_off = data_offset
+    desc_bytes = bytearray()
+    blob_parts: List[Tuple[int, bytes]] = []
+    for _tname, name_bytes, hats_dtype, shape, raw_tensor in prepared:
+        cur_off = align_up(cur_off, HATS_TENSOR_ALIGN)
+        padded_name = name_bytes.ljust(64, b"\x00")
+        shape4 = list(shape) + [0] * (4 - len(shape))
+        desc_bytes += HATS_TENSOR_DESC_STRUCT.pack(
+            padded_name,
+            hats_dtype,
+            len(shape),
+            0,  # flags
+            shape4[0],
+            shape4[1],
+            shape4[2],
+            shape4[3],
+            cur_off,
+            len(raw_tensor),
+            0,  # reserved
+        )
+        blob_parts.append((cur_off, raw_tensor))
+        cur_off += len(raw_tensor)
+
+    footer_offset = align_up(cur_off, HATS_TENSOR_ALIGN)
+    total_size = footer_offset + HATS_FOOTER_SIZE
+
+    header_bytes = HATS_HEADER_STRUCT.pack(
+        HATS_MAGIC,
+        HATS_FORMAT_MAJOR,
+        HATS_FORMAT_MINOR,
+        ver,
+        eff_flags,
+        len(prepared),
+        manifest_offset,
+        manifest_size,
+        tensor_table_offset,
+        data_offset,
+        total_size,
+    )
+
+    out = bytearray(total_size)
+    out[0:HATS_HEADER_SIZE] = header_bytes
+    out[manifest_offset : manifest_offset + manifest_size] = manifest_bytes
+    out[tensor_table_offset : tensor_table_offset + tensor_table_size] = desc_bytes
+    for off, raw_tensor in blob_parts:
+        out[off : off + len(raw_tensor)] = raw_tensor
+
+    content_sha256 = hashlib.sha256(memoryview(out)[:footer_offset]).digest()
+    footer_bytes = HATS_FOOTER_STRUCT.pack(
+        HATS_FOOTER_MAGIC,
+        ver,
+        eff_flags,
+        content_sha256,
+        total_size,
+        0,
+    )
+    out[footer_offset:total_size] = footer_bytes
+    return bytes(out)
+
+
+def write_hats(
+    path: str | Path,
+    manifest: Mapping[str, Any],
+    tensors: Mapping[str, np.ndarray | Tuple[np.ndarray, int]],
+    *,
+    artifact_version: int = 1,
+    artifact_semver: Optional[str] = None,
+    flags: Optional[int] = None,
+) -> Path:
+    """Write a complete, verified ``.hats`` v1.0 single-file bundle to ``path``."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    blob = serialize_hats(
+        manifest,
+        tensors,
+        artifact_version=artifact_version,
+        artifact_semver=artifact_semver,
+        flags=flags,
+    )
+    out_path.write_bytes(blob)
+    return out_path
+
+
+def read_hats_bytes(
+    raw: bytes | bytearray | memoryview,
+    *,
+    verify_sha256: bool = True,
+    check_finite: bool = True,
+) -> HatsBundle:
+    """Parse and validate a ``.hats`` v1.0 bundle directly from memory (zero-copy friendly)."""
+    mv = memoryview(raw)
+    nbytes = len(mv)
+    if nbytes < HATS_HEADER_SIZE + HATS_FOOTER_SIZE:
+        raise ValueError(f"HATS buffer too small ({nbytes} bytes, minimum {HATS_HEADER_SIZE + HATS_FOOTER_SIZE})")
+    if nbytes % HATS_TENSOR_ALIGN != 0:
+        raise ValueError(f"HATS total size {nbytes} is not {HATS_TENSOR_ALIGN}-byte aligned")
+
+    (
+        magic,
+        fmt_major,
+        fmt_minor,
+        artifact_ver,
+        flags,
+        tensor_count,
+        manifest_off,
+        manifest_size,
+        table_off,
+        data_off,
+        total_size,
+    ) = HATS_HEADER_STRUCT.unpack_from(mv, 0)
+
+    if magic != HATS_MAGIC:
+        raise ValueError(f"Invalid HATS magic: {magic!r} (expected {HATS_MAGIC!r})")
+    if fmt_major != HATS_FORMAT_MAJOR:
+        raise ValueError(f"Unsupported HATS format major version {fmt_major} (expected {HATS_FORMAT_MAJOR})")
+    if artifact_ver < 1:
+        raise ValueError(f"Invalid HATS artifact_version {artifact_ver} (must be >= 1)")
+    if total_size != nbytes:
+        raise ValueError(f"HATS header total_size ({total_size}) != actual size ({nbytes})")
+
+    footer_off = total_size - HATS_FOOTER_SIZE
+    f_magic, f_art_ver, f_flags, f_sha256, f_total_size, _f_res = HATS_FOOTER_STRUCT.unpack_from(mv, footer_off)
+    if f_magic != HATS_FOOTER_MAGIC:
+        raise ValueError(f"Invalid HATS footer magic: {f_magic!r} (expected {HATS_FOOTER_MAGIC!r})")
+    if f_art_ver != artifact_ver:
+        raise ValueError(
+            f"HATS header/footer artifact_version mismatch ({artifact_ver} vs {f_art_ver})"
+        )
+    if f_flags != flags:
+        raise ValueError(f"HATS header/footer flags mismatch ({flags:#x} vs {f_flags:#x})")
+    if f_total_size != total_size:
+        raise ValueError(f"HATS header/footer total_size mismatch ({total_size} vs {f_total_size})")
+
+    if verify_sha256:
+        actual_sha = hashlib.sha256(mv[:footer_off]).digest()
+        if actual_sha != f_sha256:
+            raise ValueError(
+                f"HATS SHA-256 integrity mismatch: expected {f_sha256.hex()}, got {actual_sha.hex()}"
+            )
+
+    table_size = tensor_count * HATS_TENSOR_DESC_SIZE
+    if manifest_off < HATS_HEADER_SIZE or manifest_size == 0:
+        raise ValueError(f"Invalid HATS manifest offset/size ({manifest_off}, {manifest_size})")
+    if manifest_off + manifest_size > table_off:
+        raise ValueError("HATS manifest overlaps tensor descriptor table")
+    if table_off % 8 != 0:
+        raise ValueError(f"HATS tensor_table_offset ({table_off}) not 8-byte aligned")
+    if table_off + table_size > data_off:
+        raise ValueError("HATS tensor descriptor table overlaps tensor data section")
+    if data_off % HATS_TENSOR_ALIGN != 0:
+        raise ValueError(f"HATS data_offset ({data_off}) not {HATS_TENSOR_ALIGN}-byte aligned")
+    if data_off > footer_off:
+        raise ValueError(f"HATS data_offset ({data_off}) exceeds footer_offset ({footer_off})")
+
+    try:
+        manifest = json.loads(bytes(mv[manifest_off : manifest_off + manifest_size]).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid HATS UTF-8 JSON manifest: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError("HATS manifest root must be a JSON object")
+
+    man_ver = manifest.get("artifact_version")
+    if man_ver is None or int(man_ver) != artifact_ver:
+        raise ValueError(
+            f"HATS manifest artifact_version ({man_ver!r}) != binary header artifact_version ({artifact_ver})"
+        )
+
+    tensors: Dict[str, HatsTensorRecord] = {}
+    occupied_ranges: List[Tuple[int, int, str]] = []
+    for i in range(tensor_count):
+        pos = table_off + i * HATS_TENSOR_DESC_SIZE
+        raw_name, dtype, ndim, _tflags, d0, d1, d2, d3, t_off, byte_size, _res = (
+            HATS_TENSOR_DESC_STRUCT.unpack_from(mv, pos)
+        )
+        nul = raw_name.find(b"\x00")
+        if nul <= 0:
+            raise ValueError(f"HATS tensor[{i}] has missing/empty NUL-terminated name")
+        try:
+            tname = raw_name[:nul].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"HATS tensor[{i}] name is not valid UTF-8") from exc
+        if tname in tensors:
+            raise ValueError(f"Duplicate HATS tensor name '{tname}'")
+        if dtype not in _HATS_DTYPE_TO_NP:
+            raise ValueError(f"Unsupported HATS dtype {dtype} for tensor '{tname}'")
+        if ndim < 1 or ndim > 4:
+            raise ValueError(f"Invalid ndim {ndim} for tensor '{tname}'")
+        raw_dims = (d0, d1, d2, d3)
+        shape = tuple(int(x) for x in raw_dims[:ndim])
+        if any(x <= 0 for x in shape) or any(x != 0 for x in raw_dims[ndim:]):
+            raise ValueError(f"Invalid shape {raw_dims} for ndim={ndim} on tensor '{tname}'")
+
+        expected_bytes = int(np.prod(shape, dtype=np.int64)) * HATS_DTYPE_ITEMSIZE[dtype]
+        if byte_size != expected_bytes:
+            raise ValueError(
+                f"HATS tensor '{tname}' byte_size mismatch: header={byte_size}, shape*itemsize={expected_bytes}"
+            )
+        if t_off % HATS_TENSOR_ALIGN != 0:
+            raise ValueError(
+                f"HATS tensor '{tname}' data_offset {t_off} is not {HATS_TENSOR_ALIGN}-byte aligned"
+            )
+        if t_off < data_off or t_off + byte_size > footer_off:
+            raise ValueError(
+                f"HATS tensor '{tname}' range [{t_off}, {t_off + byte_size}) out of bounds [{data_off}, {footer_off})"
+            )
+        occupied_ranges.append((t_off, t_off + byte_size, tname))
+
+        np_dt = _HATS_DTYPE_TO_NP[dtype]
+        arr = np.frombuffer(mv[t_off : t_off + byte_size], dtype=np_dt).reshape(shape).copy()
+        if check_finite:
+            if dtype in (HATS_DTYPE_F32, HATS_DTYPE_F16, HATS_DTYPE_F64) and not np.all(np.isfinite(arr)):
+                raise ValueError(f"Non-finite value detected in HATS tensor '{tname}'")
+            if dtype == HATS_DTYPE_BF16 and np.any((arr & np.uint16(0x7F80)) == np.uint16(0x7F80)):
+                raise ValueError(f"Non-finite BF16 value detected in HATS tensor '{tname}'")
+            if tname in ("router.ood_whiten", "router.ood_inv_std") and dtype in (
+                HATS_DTYPE_F32,
+                HATS_DTYPE_F16,
+                HATS_DTYPE_F64,
+            ):
+                if np.any(arr <= 0.0):
+                    raise ValueError(f"HATS tensor '{tname}' must be strictly positive (> 0)")
+
+        tensors[tname] = HatsTensorRecord(
+            name=tname,
+            dtype=dtype,
+            shape=shape,
+            data_offset=t_off,
+            byte_size=byte_size,
+            data=arr,
+        )
+
+    # Ensure tensor byte ranges never overlap
+    occupied_ranges.sort(key=lambda x: x[0])
+    for idx in range(1, len(occupied_ranges)):
+        prev_start, prev_end, prev_name = occupied_ranges[idx - 1]
+        cur_start, _cur_end, cur_name = occupied_ranges[idx]
+        if cur_start < prev_end:
+            raise ValueError(
+                f"Overlapping HATS tensors: '{prev_name}' [{prev_start}, {prev_end}) vs '{cur_name}' at {cur_start}"
+            )
+
+    header = HatsHeader(
+        format_major=fmt_major,
+        format_minor=fmt_minor,
+        artifact_version=artifact_ver,
+        flags=flags,
+        tensor_count=tensor_count,
+        manifest_offset=manifest_off,
+        manifest_size=manifest_size,
+        tensor_table_offset=table_off,
+        data_offset=data_off,
+        total_size=total_size,
+    )
+    footer = HatsFooter(
+        artifact_version=f_art_ver,
+        flags=f_flags,
+        content_sha256=f_sha256,
+        total_size=f_total_size,
+    )
+    return HatsBundle(header=header, footer=footer, manifest=manifest, tensors=tensors)
+
+
+def read_hats(
+    path: str | Path,
+    *,
+    verify_sha256: bool = True,
+    check_finite: bool = True,
+) -> HatsBundle:
+    """Read and parse a ``.hats`` v1.0 file from disk."""
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"HATS file not found: {p}")
+    return read_hats_bytes(p.read_bytes(), verify_sha256=verify_sha256, check_finite=check_finite)
+
+
+def _validate_hats_semantics(
+    bundle: HatsBundle,
+    *,
+    expected_artifact_version: Optional[int] = None,
+    expected_model_hint: Optional[str] = None,
+    check_allowlist: bool = False,
+) -> None:
+    man = bundle.manifest
+    if expected_artifact_version is not None and bundle.header.artifact_version != int(expected_artifact_version):
+        raise ValueError(
+            f"HATS artifact_version mismatch: got {bundle.header.artifact_version}, "
+            f"expected {expected_artifact_version}"
+        )
+
+    model_hint = str(man.get("model_hint") or (man.get("hats_forge") or {}).get("arch_hint") or "")
+    if check_allowlist and model_hint:
+        from hats_forge.model_inspector import RADIANCE_ARCH_ID_ALLOWLIST
+
+        if model_hint not in RADIANCE_ARCH_ID_ALLOWLIST:
+            raise ValueError(
+                f"HATS model_hint {model_hint!r} is not in Radiance allowlist {sorted(RADIANCE_ARCH_ID_ALLOWLIST)}"
+            )
+    if expected_model_hint is not None and model_hint != expected_model_hint:
+        raise ValueError(f"HATS model_hint mismatch: got {model_hint!r}, expected {expected_model_hint!r}")
+
+    mode = man.get("mode")
+    if mode not in ("cast", "project", "add"):
+        raise ValueError(f"Unsupported HATS manifest mode: {mode!r}")
+
+    layer_range = man.get("layer_range")
+    if not isinstance(layer_range, list) or len(layer_range) != 2:
+        raise ValueError(f"HATS manifest missing valid 2-element layer_range: {layer_range!r}")
+    first_l, last_l = int(layer_range[0]), int(layer_range[1])
+    if first_l < 1 or last_l < first_l:
+        raise ValueError(f"Invalid HATS layer_range [{first_l}, {last_l}]")
+
+    for l in range(first_l, last_l + 1):
+        if f"direction.{l}" not in bundle.tensors:
+            raise ValueError(f"HATS bundle missing required tensor 'direction.{l}' for layer_range [{first_l}, {last_l}]")
+
+    if mode == "cast":
+        cast = man.get("cast")
+        if not isinstance(cast, dict):
+            raise ValueError("HATS mode='cast' requires 'cast' object in manifest")
+        R = int(cast["n_routes"])
+        E = int(cast["n_experts"])
+        router_layer = int(cast["router_layer"])
+        if not (1 <= R <= 16) or not (1 <= E <= 16):
+            raise ValueError(f"Invalid HATS CAST dimensions: n_routes={R}, n_experts={E}")
+        if router_layer < 0:
+            raise ValueError(f"HATS cast.router_layer ({router_layer}) must be >= 0")
+        for req in ("router.mu", "router.w"):
+            if req not in bundle.tensors:
+                raise ValueError(f"HATS CAST bundle missing required tensor '{req}'")
+        if "route_map" in cast:
+            rmap = cast["route_map"]
+            if not isinstance(rmap, list) or len(rmap) != R:
+                raise ValueError("HATS cast.route_map length != n_routes")
+        if "ttc_route_n" in cast and cast["ttc_route_n"] is not None:
+            trn = cast["ttc_route_n"]
+            if not isinstance(trn, list) or len(trn) != R or any(not (1 <= int(x) <= 16) for x in trn):
+                raise ValueError(f"Invalid HATS cast.ttc_route_n: {trn!r}")
+        te_eff = cast.get("think_exit_by_effort")
+        if isinstance(te_eff, dict):
+            bad_keys = [k for k in te_eff.keys() if str(k).lower() not in _VALID_EFFORT_KEYS]
+            if bad_keys:
+                raise ValueError(f"Invalid HATS think_exit_by_effort keys: {bad_keys}")
+
+    # Validate optional embedded single-file auto_refusal block & refusal.* tensors
+    auto_ref = man.get("auto_refusal")
+    if isinstance(auto_ref, dict) and bool(auto_ref.get("enabled", False)):
+        cond_l = int(auto_ref.get("condition_layer", -1))
+        ref_first = int(auto_ref.get("first_layer", first_l))
+        ref_last = int(auto_ref.get("last_layer", last_l))
+        ref_tau = float(auto_ref.get("threshold", 0.0))
+        ref_scale = float(auto_ref.get("scale", 1.0))
+        ref_has_mu = bool(auto_ref.get("has_mu", "refusal.condition.mu" in bundle.tensors))
+        if cond_l < 1:
+            raise ValueError(f"HATS auto_refusal.condition_layer must be >= 1, got {cond_l}")
+        if ref_first < 1 or ref_last < ref_first:
+            raise ValueError(f"Invalid HATS auto_refusal layer range [{ref_first}, {ref_last}]")
+        if not np.isfinite(ref_tau) or not (-1.0 <= ref_tau <= 1.0):
+            raise ValueError(f"HATS auto_refusal.threshold must be in [-1, 1], got {ref_tau}")
+        if not np.isfinite(ref_scale) or ref_scale <= 0.0:
+            raise ValueError(f"HATS auto_refusal.scale must be > 0, got {ref_scale}")
+        if "refusal.condition.w" not in bundle.tensors:
+            raise ValueError("HATS auto_refusal.enabled=true requires tensor 'refusal.condition.w'")
+        cw_rec = bundle.tensors["refusal.condition.w"]
+        if len(cw_rec.shape) != 1 or cw_rec.dtype != HATS_DTYPE_F32:
+            raise ValueError(
+                f"HATS 'refusal.condition.w' must be 1D F32 [n_embd], got shape={cw_rec.shape} dtype={cw_rec.dtype_name}"
+            )
+        D_ref = cw_rec.shape[0]
+        if ref_has_mu:
+            if "refusal.condition.mu" not in bundle.tensors:
+                raise ValueError("HATS auto_refusal.has_mu=true requires tensor 'refusal.condition.mu'")
+            cmu_rec = bundle.tensors["refusal.condition.mu"]
+            if cmu_rec.shape != (D_ref,) or cmu_rec.dtype != HATS_DTYPE_F32:
+                raise ValueError(
+                    f"HATS 'refusal.condition.mu' must be F32 ({D_ref},), got shape={cmu_rec.shape}"
+                )
+        for rl in range(ref_first, ref_last + 1):
+            rname = f"refusal.dir.{rl}"
+            if rname not in bundle.tensors:
+                raise ValueError(
+                    f"HATS auto_refusal missing required tensor '{rname}' for [{ref_first}, {ref_last}]"
+                )
+            rrec = bundle.tensors[rname]
+            if rrec.dtype != HATS_DTYPE_F32:
+                raise ValueError(f"HATS '{rname}' must be F32, got {rrec.dtype_name}")
+            ok_1d = len(rrec.shape) == 1 and (rrec.shape[0] == D_ref or rrec.shape[0] % D_ref == 0)
+            ok_2d = len(rrec.shape) == 2 and rrec.shape[1] == D_ref
+            if not (ok_1d or ok_2d):
+                raise ValueError(
+                    f"HATS '{rname}' shape {rrec.shape} incompatible with refusal.condition.w width {D_ref}"
+                )
+
+
+def verify_hats_bytes(
+    raw: bytes | bytearray | memoryview,
+    *,
+    expected_artifact_version: Optional[int] = None,
+    expected_model_hint: Optional[str] = None,
+    check_allowlist: bool = False,
+) -> Dict[str, Any]:
+    """Full cryptographic + structural + HATS/CAST semantic verification from memory."""
+    bundle = read_hats_bytes(raw, verify_sha256=True, check_finite=True)
+    _validate_hats_semantics(
+        bundle,
+        expected_artifact_version=expected_artifact_version,
+        expected_model_hint=expected_model_hint,
+        check_allowlist=check_allowlist,
+    )
+    return _bundle_summary(bundle)
+
+
+def verify_hats(
+    path: str | Path,
+    *,
+    expected_artifact_version: Optional[int] = None,
+    expected_model_hint: Optional[str] = None,
+    check_filename_version: bool = True,
+    check_allowlist: bool = False,
+) -> Dict[str, Any]:
+    """Verify a ``.hats`` v1.0 file on disk (SHA-256, 64 B alignment, schema, optional filename version)."""
+    p = Path(path)
+    bundle = read_hats(p, verify_sha256=True, check_finite=True)
+    _validate_hats_semantics(
+        bundle,
+        expected_artifact_version=expected_artifact_version,
+        expected_model_hint=expected_model_hint,
+        check_allowlist=check_allowlist,
+    )
+    if check_filename_version:
+        _stem, fname_ver, _ext = parse_versioned_filename(p)
+        if fname_ver is not None and fname_ver != bundle.header.artifact_version:
+            raise ValueError(
+                f"HATS filename version (-v{fname_ver}) disagrees with embedded "
+                f"artifact_version ({bundle.header.artifact_version}) in '{p.name}'"
+            )
+    summary = _bundle_summary(bundle)
+    summary["path"] = str(p)
+    return summary
+
+
+def _bundle_summary(bundle: HatsBundle) -> Dict[str, Any]:
+    man = bundle.manifest
+    cast = man.get("cast") if isinstance(man.get("cast"), dict) else {}
+    auto_ref = man.get("auto_refusal") if isinstance(man.get("auto_refusal"), dict) else None
+    return {
+        "format": "hats",
+        "format_version": bundle.header.format_version,
+        "artifact_version": bundle.header.artifact_version,
+        "artifact_semver": man.get("artifact_semver"),
+        "flags": bundle.header.flags,
+        "mode": man.get("mode"),
+        "model_hint": man.get("model_hint") or (man.get("hats_forge") or {}).get("arch_hint"),
+        "hc_streams": int(man.get("hc_streams", (man.get("hats_forge") or {}).get("hc_streams", 1))),
+        "layer_range": man.get("layer_range"),
+        "n_routes": cast.get("n_routes"),
+        "n_experts": cast.get("n_experts"),
+        "auto_refusal_embedded": bool(auto_ref is not None and auto_ref.get("enabled", False)),
+        "auto_refusal": auto_ref,
+        "n_tensors": bundle.header.tensor_count,
+        "total_size": bundle.header.total_size,
+        "content_sha256": bundle.footer.sha256_hex,
+        "tensors": [
+            {
+                "name": rec.name,
+                "dtype": rec.dtype_name,
+                "shape": list(rec.shape),
+                "data_offset": rec.data_offset,
+                "byte_size": rec.byte_size,
+                "aligned_64": (rec.data_offset % HATS_TENSOR_ALIGN == 0),
+            }
+            for rec in bundle.tensors.values()
+        ],
+    }
+
+
+def inspect_hats(path: str | Path, *, verify: bool = True) -> Dict[str, Any]:
+    """Inspect a ``.hats`` v1.0 file and return a JSON-serializable summary dict."""
+    if verify:
+        return verify_hats(path, check_filename_version=False)
+    p = Path(path)
+    bundle = read_hats(p, verify_sha256=False, check_finite=False)
+    summary = _bundle_summary(bundle)
+    summary["path"] = str(p)
+    return summary
+
+
+def convert_gguf_json_to_hats(
+    gguf_path: str | Path,
+    json_path: Optional[str | Path] = None,
+    out_path: Optional[str | Path] = None,
+    *,
+    refusal_gguf_path: Optional[str | Path] = None,
+    refusal_json_path: Optional[str | Path] = None,
+    artifact_version: int = 1,
+    artifact_semver: Optional[str] = None,
+    verify: bool = True,
+) -> Path:
+    """Losslessly convert a legacy ``.control-vector.gguf`` + ``.json`` pair into one ``.hats`` file.
+
+    GGUF reversed ``ne[]`` dimensions are automatically read into row-major C-contiguous
+    NumPy shapes via :func:`hats_forge.gguf_io.read_gguf`, and GGUF metadata keys
+    (``controlvector.model_hint``, ``controlvector.per_stream``, ``hats_forge.*``)
+    are preserved cleanly inside the ``.hats`` UTF-8 JSON manifest.
+
+    If ``refusal_gguf_path`` is provided, also merges the standalone conditional refusal
+    sidecar (``condition.w``, ``condition.mu``, ``direction.<l>``) directly into the same
+    single ``.hats`` file under ``manifest["auto_refusal"]`` and ``refusal.*`` tensors.
+    """
+    gp = Path(gguf_path)
+    if not gp.is_file():
+        raise ValueError(f"GGUF file not found: {gp}")
+    jp = Path(json_path) if json_path is not None else gp.with_suffix(".json")
+    if not jp.is_file():
+        raise ValueError(f"JSON sidecar not found: {jp}")
+
+    doc = read_gguf(gp)
+    if doc.metadata.get("general.architecture") != "controlvector":
+        raise ValueError(
+            f"Expected GGUF general.architecture='controlvector', got {doc.metadata.get('general.architecture')!r}"
+        )
+
+    sidecar = json.loads(jp.read_text(encoding="utf-8"))
+    if not isinstance(sidecar, dict):
+        raise ValueError(f"{jp}: JSON sidecar must be an object")
+
+    manifest: Dict[str, Any] = copy.deepcopy(sidecar)
+    model_hint = doc.metadata.get("controlvector.model_hint")
+    if model_hint and "model_hint" not in manifest:
+        manifest["model_hint"] = str(model_hint)
+    per_stream_kv = int(doc.metadata.get("controlvector.per_stream", 0)) == 1
+    hf_meta = manifest.get("hats_forge") if isinstance(manifest.get("hats_forge"), dict) else {}
+    hc_streams = int(manifest.get("hc_streams", hf_meta.get("hc_streams", 4 if per_stream_kv else 1)))
+    manifest["hc_streams"] = hc_streams
+    manifest["per_stream"] = bool(per_stream_kv or hc_streams > 1)
+    if "layout" not in manifest and doc.metadata.get("hats_forge.layout"):
+        manifest["layout"] = str(doc.metadata["hats_forge.layout"])
+    manifest["source_gguf_metadata"] = {
+        k: v for k, v in doc.metadata.items() if isinstance(v, (str, int, float, bool))
+    }
+
+    tensors: Dict[str, np.ndarray] = {name: rec.data for name, rec in doc.tensors.items()}
+
+    # Optional merge of standalone conditional auto-refusal sidecar into single .hats file
+    if refusal_gguf_path is not None:
+        rgp = Path(refusal_gguf_path)
+        if not rgp.is_file():
+            raise ValueError(f"Refusal GGUF file not found: {rgp}")
+        rjp = Path(refusal_json_path) if refusal_json_path is not None else rgp.with_suffix(".json")
+        if not rjp.is_file():
+            raise ValueError(f"Refusal JSON sidecar not found: {rjp}")
+        rdoc = read_gguf(rgp)
+        rjson = json.loads(rjp.read_text(encoding="utf-8"))
+        if not isinstance(rjson, dict):
+            raise ValueError(f"{rjp}: refusal JSON sidecar must be an object")
+        r_dirs = sorted(
+            (int(k[10:]), rec.data.astype(np.float32))
+            for k, rec in rdoc.tensors.items()
+            if k.startswith("direction.")
+        )
+        if not r_dirs:
+            raise ValueError(f"{rgp}: refusal sidecar holds no direction.<l> tensors")
+        rlr = rjson.get("layer_range")
+        if isinstance(rlr, list) and len(rlr) == 2:
+            r_first, r_last = int(rlr[0]), int(rlr[1])
+        else:
+            r_first, r_last = r_dirs[0][0], r_dirs[-1][0]
+        cond_layer = int(rjson.get("condition_layer", r_first))
+        if "condition.w" in rdoc.tensors:
+            cw = rdoc.tensors["condition.w"].data.astype(np.float32).reshape(-1)
+        else:
+            # Default to stream-averaged unit direction at condition_layer
+            d_cond = dict(r_dirs).get(cond_layer, r_dirs[0][1])
+            d_2d = d_cond.reshape(hc_streams, -1) if (hc_streams > 1 and d_cond.size % hc_streams == 0) else d_cond.reshape(1, -1)
+            cw = d_2d.mean(axis=0).astype(np.float32)
+            nrm = float(np.linalg.norm(cw))
+            if nrm > 0.0:
+                cw = (cw / nrm).astype(np.float32)
+        tensors["refusal.condition.w"] = cw
+        has_mu = "condition.mu" in rdoc.tensors
+        if has_mu:
+            tensors["refusal.condition.mu"] = rdoc.tensors["condition.mu"].data.astype(np.float32).reshape(-1)
+        for rl, arr in r_dirs:
+            if r_first <= rl <= r_last:
+                tensors[f"refusal.dir.{rl}"] = arr
+        manifest["auto_refusal"] = {
+            "enabled": True,
+            "condition_layer": cond_layer,
+            "threshold": float(rjson.get("condition_threshold", 0.20)),
+            "invert": bool(rjson.get("condition_invert", False)),
+            "scale": float(rjson.get("scale", 1.0)),
+            "first_layer": r_first,
+            "last_layer": r_last,
+            "has_mu": has_mu,
+        }
+
+    if out_path is None:
+        target = gp.parent / canonical_hats_filename(gp.name, version=artifact_version)
+    else:
+        target = Path(out_path)
+        if target.is_dir():
+            target = target / canonical_hats_filename(gp.name, version=artifact_version)
+
+    written = write_hats(
+        target,
+        manifest,
+        tensors,
+        artifact_version=artifact_version,
+        artifact_semver=artifact_semver,
+    )
+    if verify:
+        verify_hats(written, expected_artifact_version=artifact_version, check_filename_version=False)
+    return written

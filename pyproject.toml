@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hats-forge"
+version = "0.2.0"
+description = "Model-agnostic HATS / CAST v3 control-vector trainer and packager for Radiance"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26.0",
+    "PyYAML>=6.0.1",
+    "torch>=2.4.0",
+]
+
+[project.optional-dependencies]
+hf = [
+    "transformers>=5.19.0",
+    "accelerate>=1.0.0",
+    "safetensors>=0.4.5",
+    "huggingface-hub>=0.26.0",
+    "sentencepiece>=0.2.0",
+    "protobuf>=4.25.0",
+    "pillow>=10.0.0",
+]
+quant = [
+    "bitsandbytes>=0.45.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+hats-forge = "hats_forge.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["hats_forge*"]
+
+[tool.setuptools.package-data]
+hats_forge = ["presets/*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
