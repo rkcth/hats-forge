@@ -22,7 +22,7 @@ import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -130,6 +130,7 @@ def strip_artifact_stem(name_or_path: str | Path) -> str:
         ".rad",
         ".gguf",
         ".json",
+        ".npz",
     ):
         if base.endswith(suffix):
             base = base[: -len(suffix)]
@@ -815,6 +816,8 @@ def _bundle_summary(bundle: HatsBundle) -> Dict[str, Any]:
         "layer_range": man.get("layer_range"),
         "n_routes": cast.get("n_routes"),
         "n_experts": cast.get("n_experts"),
+        "route_names": cast.get("route_names"),
+        "expert_names": cast.get("expert_names"),
         "auto_refusal_embedded": bool(auto_ref is not None and auto_ref.get("enabled", False)),
         "auto_refusal": auto_ref,
         "n_tensors": bundle.header.tensor_count,
@@ -971,3 +974,706 @@ def convert_gguf_json_to_hats(
     if verify:
         verify_hats(written, expected_artifact_version=artifact_version, check_filename_version=False)
     return written
+
+
+# =============================================================================
+# Add-Only Expert Insertion (`hats-forge add-expert`)
+# =============================================================================
+
+HATS_CAST_MAX_EXPERTS = 16
+HATS_CAST_MAX_ROUTES = 16
+
+_PHASE_NAME_TO_IDX: Dict[str, int] = {
+    "0": 0,
+    "early": 0,
+    "prefill": 0,
+    "1": 1,
+    "think_late": 1,
+    "think": 1,
+    "2": 2,
+    "output": 2,
+}
+
+
+def parse_phase_list(phases: str | Sequence[int | str]) -> Tuple[int, ...]:
+    """Parse phase specification (e.g. ``'all'``, ``'output'``, ``'early,output'``, ``(0, 2)``)."""
+    if isinstance(phases, str):
+        raw_s = phases.strip().lower()
+        if not raw_s or raw_s == "all":
+            return (0, 1, 2)
+        tokens: Sequence[int | str] = [tok.strip() for tok in raw_s.split(",") if tok.strip()]
+    else:
+        tokens = list(phases)
+    if not tokens:
+        raise ValueError("phases must not be empty")
+    out: List[int] = []
+    for tok in tokens:
+        if isinstance(tok, bool):
+            raise ValueError(f"Invalid phase specifier: {tok!r}")
+        if isinstance(tok, int):
+            if tok not in (0, 1, 2):
+                raise ValueError(f"Phase index must be in {{0, 1, 2}}, got {tok}")
+            idx = tok
+        else:
+            key = str(tok).strip().lower()
+            if key == "all":
+                return (0, 1, 2)
+            if key not in _PHASE_NAME_TO_IDX:
+                raise ValueError(
+                    f"Unknown phase {tok!r}; expected 'all' or subset of early, think_late, output (0, 1, 2)"
+                )
+            idx = _PHASE_NAME_TO_IDX[key]
+        if idx not in out:
+            out.append(idx)
+    return tuple(sorted(out))
+
+
+@dataclass(frozen=True)
+class ExpertSpec:
+    """Specification for appending one new expert into an existing CAST ``.hats`` bundle."""
+
+    name: str
+    directions: Dict[int, np.ndarray]
+    target_cos: Optional[float | Sequence[float]] = None
+    target_proj: Optional[Dict[int, np.ndarray]] = None
+    inject_mode: Optional[str] = None
+    bind_route: Optional[str] = None
+    route_name: Optional[str] = None
+    phases: Tuple[int, ...] = (0, 1, 2)
+    router_weight: Optional[np.ndarray] = None
+    router_bias: float = 0.0
+    ttc_n: int = 1
+    match_layer_norms: bool = False
+
+
+def _detect_direction_layout(
+    shape: Tuple[int, ...],
+    *,
+    n_experts: int,
+    hc_streams: int,
+) -> Tuple[str, int]:
+    """Infer ``(layout, hidden_size)`` from an existing ``direction.<l>`` tensor shape."""
+    if len(shape) != 2:
+        raise ValueError(f"Expected 2D CAST direction tensor, got shape {shape}")
+    rows, cols = int(shape[0]), int(shape[1])
+    if hc_streams == 1:
+        if rows != n_experts:
+            raise ValueError(f"direction tensor rows ({rows}) != n_experts ({n_experts}) for hc_streams=1")
+        return "single", cols
+    if rows == n_experts * hc_streams:
+        return "code000", cols
+    if rows == n_experts and cols % hc_streams == 0:
+        return "flat", cols // hc_streams
+    raise ValueError(
+        f"Cannot infer direction layout from shape {shape} with n_experts={n_experts}, hc_streams={hc_streams}"
+    )
+
+
+def _detect_router_layout(
+    shape: Tuple[int, ...],
+    *,
+    n_routes: int,
+    hc_streams: int,
+    hidden_size: int,
+) -> str:
+    """Infer ``router.w`` layout: ``'mean'`` (R, D), ``'code000'`` (R*hc, D), or ``'flat'`` (R, hc*D)."""
+    if shape == (n_routes, hidden_size):
+        return "mean"
+    if hc_streams > 1 and shape == (n_routes * hc_streams, hidden_size):
+        return "code000"
+    if hc_streams > 1 and shape == (n_routes, hc_streams * hidden_size):
+        return "flat"
+    raise ValueError(
+        f"Unsupported router.w shape {shape} for n_routes={n_routes}, hc_streams={hc_streams}, D={hidden_size}"
+    )
+
+
+def _reshape_single_expert_dir(
+    arr: np.ndarray,
+    *,
+    hc_streams: int,
+    hidden_size: int,
+    label: str,
+) -> np.ndarray:
+    """Normalize one expert's layer direction to contiguous float32 shape ``(hc_streams, hidden_size)``."""
+    a = np.asarray(arr, dtype=np.float32)
+    if not np.all(np.isfinite(a)):
+        raise ValueError(f"Expert direction '{label}' contains non-finite (NaN/Inf) values")
+    if hc_streams == 1:
+        if a.shape == (hidden_size,):
+            return np.ascontiguousarray(a.reshape(1, hidden_size))
+        if a.shape == (1, hidden_size):
+            return np.ascontiguousarray(a)
+        raise ValueError(
+            f"Expert direction '{label}' has shape {a.shape}; expected ({hidden_size},) or (1, {hidden_size})"
+        )
+    if a.shape == (hc_streams, hidden_size):
+        return np.ascontiguousarray(a)
+    if a.shape == (hc_streams * hidden_size,):
+        return np.ascontiguousarray(a.reshape(hc_streams, hidden_size))
+    if a.shape == (1, hc_streams * hidden_size):
+        return np.ascontiguousarray(a.reshape(hc_streams, hidden_size))
+    raise ValueError(
+        f"Expert direction '{label}' has shape {a.shape}; expected ({hc_streams}, {hidden_size}) or ({hc_streams * hidden_size},)"
+    )
+
+
+def _reshape_router_row(
+    arr: np.ndarray,
+    *,
+    router_layout: str,
+    hc_streams: int,
+    hidden_size: int,
+    label: str,
+) -> np.ndarray:
+    """Normalize one route's weight vector to match existing ``router.w`` row shape."""
+    a = np.asarray(arr, dtype=np.float32)
+    if not np.all(np.isfinite(a)):
+        raise ValueError(f"Router weight '{label}' contains non-finite (NaN/Inf) values")
+    if router_layout == "mean":
+        if a.shape in ((hidden_size,), (1, hidden_size)):
+            return np.ascontiguousarray(a.reshape(1, hidden_size))
+        raise ValueError(
+            f"Router weight '{label}' has shape {a.shape}; expected ({hidden_size},) or (1, {hidden_size})"
+        )
+    if router_layout == "code000":
+        if a.shape in ((hc_streams, hidden_size), (hc_streams * hidden_size,), (1, hc_streams * hidden_size)):
+            return np.ascontiguousarray(a.reshape(hc_streams, hidden_size))
+        raise ValueError(
+            f"Router weight '{label}' has shape {a.shape}; expected ({hc_streams}, {hidden_size}) or ({hc_streams * hidden_size},)"
+        )
+    # flat: (1, hc * D)
+    if a.shape in ((hc_streams, hidden_size), (hc_streams * hidden_size,), (1, hc_streams * hidden_size)):
+        return np.ascontiguousarray(a.reshape(1, hc_streams * hidden_size))
+    raise ValueError(
+        f"Router weight '{label}' has shape {a.shape}; expected ({hc_streams}, {hidden_size}) or ({hc_streams * hidden_size},)"
+    )
+
+
+def load_expert_spec_from_file(
+    path: str | Path,
+    *,
+    name: Optional[str] = None,
+    source_expert: Optional[str | int] = None,
+    target_cos: Optional[float | Sequence[float]] = None,
+    bind_route: Optional[str] = None,
+    route_name: Optional[str] = None,
+    phases: str | Sequence[int | str] = (0, 1, 2),
+    router_weight: Optional[np.ndarray] = None,
+    router_bias: Optional[float] = None,
+    ttc_n: int = 1,
+    match_layer_norms: bool = False,
+) -> ExpertSpec:
+    """Load one expert's per-layer directions (and optional target_proj/router row) from ``.npz``, ``.hats``, or ``.gguf``."""
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"Expert source file not found: {p}")
+    ext = p.suffix.lower()
+    norm_phases = parse_phase_list(phases)
+    resolved_name = name
+    directions: Dict[int, np.ndarray] = {}
+    target_proj: Optional[Dict[int, np.ndarray]] = None
+    inferred_tcos = target_cos
+    inferred_rw = router_weight
+    inferred_rb = 0.0 if router_bias is None else float(router_bias)
+
+    if ext == ".npz":
+        with np.load(p, allow_pickle=False) as zf:
+            tp_map: Dict[int, np.ndarray] = {}
+            for key in zf.files:
+                if key.startswith("direction."):
+                    layer_idx = int(key.split(".", 1)[1])
+                    directions[layer_idx] = np.asarray(zf[key], dtype=np.float32)
+                elif key.startswith("target_proj."):
+                    layer_idx = int(key.split(".", 1)[1])
+                    tp_map[layer_idx] = np.asarray(zf[key], dtype=np.float32)
+            if tp_map:
+                target_proj = tp_map
+            if inferred_rw is None and "router.w" in zf.files:
+                inferred_rw = np.asarray(zf["router.w"], dtype=np.float32)
+            if router_bias is None and "router.bias" in zf.files:
+                rb_arr = np.asarray(zf["router.bias"], dtype=np.float32).reshape(-1)
+                if rb_arr.size != 1:
+                    raise ValueError(f"{p}: router.bias must be scalar, got shape {zf['router.bias'].shape}")
+                inferred_rb = float(rb_arr[0])
+            if inferred_tcos is None and "target_cos" in zf.files:
+                tc_arr = np.asarray(zf["target_cos"], dtype=np.float32).reshape(-1)
+                inferred_tcos = float(tc_arr[0]) if tc_arr.size == 1 else [float(x) for x in tc_arr.tolist()]
+        if not resolved_name:
+            resolved_name = strip_artifact_stem(p.name)
+
+    elif ext == ".hats":
+        src = read_hats(p, verify_sha256=True, check_finite=True)
+        src_mode = src.manifest.get("mode")
+        lr = src.manifest.get("layer_range")
+        if not isinstance(lr, list) or len(lr) != 2:
+            raise ValueError(f"{p}: source .hats missing valid layer_range")
+        s_first, s_last = int(lr[0]), int(lr[1])
+        if src_mode in ("add", "project"):
+            for l in range(s_first, s_last + 1):
+                directions[l] = src.tensors[f"direction.{l}"].data.astype(np.float32)
+            if not resolved_name:
+                resolved_name = strip_artifact_stem(p.name)
+        elif src_mode == "cast":
+            scast = src.manifest["cast"]
+            s_E = int(scast["n_experts"])
+            s_hc = int(src.manifest.get("hc_streams", (src.manifest.get("hats_forge") or {}).get("hc_streams", 1)))
+            s_names = list(scast.get("expert_names") or [f"expert_{i}" for i in range(s_E)])
+            if source_expert is None:
+                if s_E == 1:
+                    e_idx = 0
+                else:
+                    raise ValueError(
+                        f"{p}: source CAST .hats has {s_E} experts ({s_names}); specify source_expert to select one"
+                    )
+            elif isinstance(source_expert, int):
+                e_idx = source_expert
+            elif source_expert in s_names:
+                e_idx = s_names.index(source_expert)
+            else:
+                try:
+                    e_idx = int(source_expert)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"{p}: source_expert {source_expert!r} not found in {s_names}"
+                    ) from exc
+            if not (0 <= e_idx < s_E):
+                raise ValueError(f"{p}: source_expert index {e_idx} out of range [0, {s_E})")
+            if not resolved_name:
+                resolved_name = s_names[e_idx]
+            layout, D_src = _detect_direction_layout(
+                src.tensors[f"direction.{s_first}"].shape,
+                n_experts=s_E,
+                hc_streams=s_hc,
+            )
+            tp_map = {}
+            for l in range(s_first, s_last + 1):
+                raw_d = src.tensors[f"direction.{l}"].data.astype(np.float32)
+                if layout == "single":
+                    directions[l] = raw_d[e_idx].copy()
+                elif layout == "code000":
+                    directions[l] = raw_d[e_idx * s_hc : (e_idx + 1) * s_hc].copy()
+                else:
+                    directions[l] = raw_d[e_idx].reshape(s_hc, D_src).copy()
+                tkey = f"target_proj.{l}"
+                if tkey in src.tensors:
+                    tp_map[l] = src.tensors[tkey].data[e_idx].astype(np.float32).copy()
+            if tp_map:
+                target_proj = tp_map
+            if inferred_tcos is None and isinstance(scast.get("expert_target_cos"), list):
+                inferred_tcos = copy.deepcopy(scast["expert_target_cos"][e_idx])
+        else:
+            raise ValueError(f"{p}: unsupported source .hats mode {src_mode!r}")
+
+    elif ext == ".gguf":
+        doc = read_gguf(p)
+        dir_keys = sorted(
+            (int(k.split(".", 1)[1]), k)
+            for k in doc.tensors.keys()
+            if k.startswith("direction.")
+        )
+        if not dir_keys:
+            raise ValueError(f"{p}: GGUF file contains no direction.<l> tensors")
+        per_stream = int(doc.metadata.get("controlvector.per_stream", 0)) == 1
+        for l, k in dir_keys:
+            arr = doc.tensors[k].data.astype(np.float32)
+            if arr.ndim == 1:
+                directions[l] = arr.copy()
+            elif arr.ndim == 2:
+                if source_expert is None:
+                    if arr.shape[0] == 1 or per_stream:
+                        directions[l] = arr.copy()
+                    else:
+                        raise ValueError(
+                            f"{p}: 2D GGUF tensor '{k}' has shape {arr.shape}; pass source_expert index to select one row"
+                        )
+                else:
+                    idx = int(source_expert)
+                    if not (0 <= idx < arr.shape[0]):
+                        raise ValueError(f"{p}: source_expert index {idx} out of range [0, {arr.shape[0]})")
+                    directions[l] = arr[idx].copy()
+            else:
+                raise ValueError(f"{p}: unsupported direction tensor ndim={arr.ndim} on '{k}'")
+        if not resolved_name:
+            resolved_name = strip_artifact_stem(p.name)
+
+    else:
+        raise ValueError(f"Unsupported expert file extension '{ext}' (expected .npz, .hats, or .gguf)")
+
+    if not directions:
+        raise ValueError(f"{p}: no direction.<l> tensors found")
+    if not resolved_name or not str(resolved_name).strip():
+        raise ValueError("Expert name must be a non-empty string")
+
+    return ExpertSpec(
+        name=str(resolved_name).strip(),
+        directions=directions,
+        target_cos=inferred_tcos,
+        target_proj=target_proj,
+        bind_route=bind_route,
+        route_name=route_name,
+        phases=norm_phases,
+        router_weight=inferred_rw,
+        router_bias=inferred_rb,
+        ttc_n=int(ttc_n),
+        match_layer_norms=bool(match_layer_norms),
+    )
+
+
+def add_experts_to_hats(
+    base_hats_path: str | Path,
+    experts: Sequence[ExpertSpec],
+    out_path: Optional[str | Path] = None,
+    *,
+    artifact_version: Optional[int] = None,
+    artifact_semver: Optional[str] = None,
+    verify: bool = True,
+) -> Path:
+    """Append one or more new experts into an existing CAST ``.hats`` bundle without regenerating existing experts.
+
+    Existing expert slices (``0..old_E-1``), untouched router/OOD/token-gate/auto-refusal tensors,
+    and all existing tensor dtypes are preserved bit-for-bit. Strictly add-only: refuses to overwrite
+    an existing expert or route name and enforces Radiance's ``kCastMaxExperts = 16`` / ``kCastMaxRoutes = 16`` caps.
+    """
+    if not experts:
+        raise ValueError("add_experts_to_hats requires at least one ExpertSpec")
+
+    src_path = Path(base_hats_path)
+    bundle = read_hats(src_path, verify_sha256=True, check_finite=True)
+    _validate_hats_semantics(bundle)
+
+    if bundle.manifest.get("mode") != "cast":
+        raise ValueError(
+            f"add-expert requires a base CAST .hats bundle (mode='cast'), got mode={bundle.manifest.get('mode')!r}"
+        )
+
+    manifest = copy.deepcopy(bundle.manifest)
+    cast = manifest["cast"]
+    hf_meta = manifest.get("hats_forge") if isinstance(manifest.get("hats_forge"), dict) else {}
+    strict_c0 = bool(hf_meta.get("strict_code000", False))
+
+    first_l, last_l = int(manifest["layer_range"][0]), int(manifest["layer_range"][1])
+    layers = list(range(first_l, last_l + 1))
+    span = len(layers)
+
+    hc = int(manifest.get("hc_streams", hf_meta.get("hc_streams", 1)))
+    if hc < 1:
+        raise ValueError(f"Invalid hc_streams={hc} in base .hats manifest")
+
+    E = int(cast["n_experts"])
+    R = int(cast["n_routes"])
+    max_e = 8 if strict_c0 else HATS_CAST_MAX_EXPERTS
+    max_r = 8 if strict_c0 else HATS_CAST_MAX_ROUTES
+
+    dir_layout, D = _detect_direction_layout(
+        bundle.tensors[f"direction.{first_l}"].shape,
+        n_experts=E,
+        hc_streams=hc,
+    )
+    router_layout = _detect_router_layout(
+        bundle.tensors["router.w"].shape,
+        n_routes=R,
+        hc_streams=hc,
+        hidden_size=D,
+    )
+
+    # Preserve every tensor's exact original dtype & bytes
+    out_tensors: Dict[str, Tuple[np.ndarray, int]] = {
+        tname: (rec.data.copy(), rec.dtype) for tname, rec in bundle.tensors.items()
+    }
+
+    expert_names: List[str] = list(cast.get("expert_names") or [f"expert_{i}" for i in range(E)])
+    if len(expert_names) != E:
+        raise ValueError(f"Base manifest expert_names length ({len(expert_names)}) != n_experts ({E})")
+    route_names: List[str] = list(cast.get("route_names") or [f"route_{i}" for i in range(R)])
+    if len(route_names) != R:
+        raise ValueError(f"Base manifest route_names length ({len(route_names)}) != n_routes ({R})")
+
+    route_map: List[List[int]] = [list(map(int, row)) for row in cast["route_map"]]
+    router_bias: List[float] = [float(x) for x in cast["router_bias"]]
+    has_target_proj_tensors = all(f"target_proj.{l}" in out_tensors for l in layers)
+    per_layer_v_norm_meta: Dict[str, float] = (
+        hf_meta.get("per_layer_v_norm") if isinstance(hf_meta.get("per_layer_v_norm"), dict) else {}
+    )
+
+    added_log: List[Dict[str, Any]] = list(manifest.get("added_experts") or [])
+
+    for spec in experts:
+        ename = str(spec.name).strip()
+        if not ename:
+            raise ValueError("Expert name must be non-empty")
+        if ename in expert_names:
+            raise ValueError(
+                f"Expert '{ename}' already exists in base bundle (add-only insertion refuses overwrites)"
+            )
+        if E + 1 > max_e:
+            raise ValueError(
+                f"Cannot append expert '{ename}': n_experts would become {E + 1}, exceeding max {max_e}"
+            )
+        if spec.bind_route is not None and spec.route_name is not None:
+            raise ValueError(
+                f"Expert '{ename}': bind_route ({spec.bind_route!r}) and route_name ({spec.route_name!r}) are mutually exclusive"
+            )
+
+        norm_phases = parse_phase_list(spec.phases)
+
+        # Validate all layers upfront before mutating tensors
+        missing_layers = [l for l in layers if l not in spec.directions]
+        if missing_layers:
+            raise ValueError(
+                f"Expert '{ename}' missing direction tensors for base layer_range [{first_l}, {last_l}]: {missing_layers}"
+            )
+
+        # Validate route action upfront before mutating state
+        if spec.bind_route is not None:
+            if spec.bind_route not in route_names:
+                raise ValueError(
+                    f"Expert '{ename}': bind_route {spec.bind_route!r} not found in existing routes {route_names}"
+                )
+        if spec.route_name is not None:
+            rname = str(spec.route_name).strip()
+            if not rname:
+                raise ValueError(f"Expert '{ename}': route_name must be non-empty")
+            if rname in route_names:
+                raise ValueError(
+                    f"Route '{rname}' already exists in base bundle (add-only insertion refuses overwrites)"
+                )
+            if R + 1 > max_r:
+                raise ValueError(
+                    f"Cannot append route '{rname}': n_routes would become {R + 1}, exceeding max {max_r}"
+                )
+            if spec.router_weight is None:
+                raise ValueError(f"Adding new route '{rname}' requires router_weight")
+            if not np.isfinite(float(spec.router_bias)):
+                raise ValueError(f"Route '{rname}' router_bias must be finite, got {spec.router_bias!r}")
+            if not (1 <= int(spec.ttc_n) <= 16):
+                raise ValueError(f"Route '{rname}' ttc_n must be in [1, 16], got {spec.ttc_n}")
+
+        # Prepare per-layer directions and append to direction.<l>
+        for l in layers:
+            d_hc = _reshape_single_expert_dir(
+                spec.directions[l],
+                hc_streams=hc,
+                hidden_size=D,
+                label=f"{ename}.direction.{l}",
+            )  # (hc, D) float32
+
+            cur_arr, cur_dtype = out_tensors[f"direction.{l}"]
+            if cur_dtype != HATS_DTYPE_F32:
+                raise ValueError(f"Base direction.{l} must be F32 for add-expert, got {HATS_DTYPE_NAMES.get(cur_dtype)}")
+
+            if spec.match_layer_norms:
+                if str(l) in per_layer_v_norm_meta:
+                    target_norm = float(per_layer_v_norm_meta[str(l)])
+                else:
+                    if dir_layout == "flat":
+                        cur_view = cur_arr.reshape(E, hc, D)
+                    elif dir_layout == "code000":
+                        cur_view = cur_arr.reshape(E, hc, D)
+                    else:
+                        cur_view = cur_arr.reshape(E, 1, D)
+                    target_norm = float(np.median(np.linalg.norm(cur_view.astype(np.float64), axis=-1)))
+                norms = np.linalg.norm(d_hc.astype(np.float64), axis=-1, keepdims=True)
+                if np.any(norms <= 1e-12):
+                    raise ValueError(
+                        f"Expert '{ename}' direction.{l} has zero-norm stream; cannot apply match_layer_norms"
+                    )
+                d_hc = (d_hc.astype(np.float64) * (target_norm / norms)).astype(np.float32)
+
+            if dir_layout == "single":
+                append_block = d_hc  # (1, D)
+            elif dir_layout == "code000":
+                append_block = d_hc  # (hc, D)
+            else:
+                append_block = d_hc.reshape(1, hc * D)
+
+            new_dir = np.ascontiguousarray(np.concatenate([cur_arr, append_block], axis=0), dtype=np.float32)
+            out_tensors[f"direction.{l}"] = (new_dir, cur_dtype)
+
+            if has_target_proj_tensors:
+                tp_arr, tp_dtype = out_tensors[f"target_proj.{l}"]
+                if spec.target_proj is not None and l in spec.target_proj:
+                    tp_row = np.asarray(spec.target_proj[l], dtype=np.float32).reshape(1, hc)
+                elif spec.target_cos is not None:
+                    if isinstance(spec.target_cos, (int, float)):
+                        tc_l = float(spec.target_cos)
+                    else:
+                        tc_list = [float(x) for x in spec.target_cos]
+                        tc_l = tc_list[0] if len(tc_list) == 1 else tc_list[l - first_l]
+                    tp_row = np.full((1, hc), tc_l, dtype=np.float32)
+                else:
+                    tp_row = np.median(tp_arr.astype(np.float64), axis=0, keepdims=True).astype(np.float32)
+                if not np.all(np.isfinite(tp_row)):
+                    raise ValueError(f"Non-finite target_proj.{l} for expert '{ename}'")
+                out_tensors[f"target_proj.{l}"] = (
+                    np.ascontiguousarray(np.concatenate([tp_arr, tp_row], axis=0), dtype=np.float32),
+                    tp_dtype,
+                )
+
+        # Update manifest per-expert metadata
+        new_e_idx = E
+        expert_names.append(ename)
+        E += 1
+        cast["n_experts"] = E
+        cast["expert_names"] = list(expert_names)
+
+        if "expert_target_cos" in cast and cast["expert_target_cos"] is not None:
+            etc = list(cast["expert_target_cos"])
+            uses_per_layer = bool(etc and isinstance(etc[0], list))
+            if spec.target_cos is None:
+                if uses_per_layer:
+                    flat_vals = [float(v) for row in etc for v in (row if isinstance(row, list) else [row])]
+                    default_tc = round(float(np.mean(flat_vals)) if flat_vals else 0.18, 6)
+                    new_entry: Any = [default_tc] * span
+                else:
+                    flat_vals = [float(v) for v in etc]
+                    new_entry = round(float(np.mean(flat_vals)) if flat_vals else 0.18, 6)
+            elif isinstance(spec.target_cos, (int, float)):
+                v = float(spec.target_cos)
+                if not np.isfinite(v) or not (0.0 < v < 1.0):
+                    raise ValueError(f"Expert '{ename}' target_cos must be in (0, 1), got {v}")
+                new_entry = [round(v, 6)] * span if uses_per_layer else round(v, 6)
+            else:
+                vals = [float(x) for x in spec.target_cos]
+                if len(vals) not in (1, span):
+                    raise ValueError(
+                        f"Expert '{ename}' target_cos length {len(vals)} must be 1 or span={span}"
+                    )
+                if any((not np.isfinite(v) or not (0.0 < v < 1.0)) for v in vals):
+                    raise ValueError(f"Expert '{ename}' target_cos values must be in (0, 1): {vals}")
+                if uses_per_layer:
+                    new_entry = [round(vals[0], 6)] * span if len(vals) == 1 else [round(v, 6) for v in vals]
+                else:
+                    new_entry = round(vals[0], 6) if len(vals) == 1 else [round(v, 6) for v in vals]
+            etc.append(new_entry)
+            cast["expert_target_cos"] = etc
+
+        if "expert_target_proj" in cast and isinstance(cast["expert_target_proj"], list):
+            etp = list(cast["expert_target_proj"])
+            uses_per_layer = bool(etp and isinstance(etp[0], list))
+            val_scalar = float(spec.target_cos) if isinstance(spec.target_cos, (int, float)) else 0.18
+            etp.append([round(val_scalar, 6)] * span if uses_per_layer else round(val_scalar, 6))
+            cast["expert_target_proj"] = etp
+
+        if isinstance(cast.get("target_proj"), list):
+            tp_list = list(cast["target_proj"])
+            val_scalar = float(spec.target_cos) if isinstance(spec.target_cos, (int, float)) else (
+                float(np.mean(tp_list)) if tp_list else 0.18
+            )
+            tp_list.append(round(val_scalar, 6))
+            cast["target_proj"] = tp_list
+
+        if isinstance(cast.get("expert_inject_mode"), list):
+            eim = list(cast["expert_inject_mode"])
+            eim.append(spec.inject_mode or str(cast.get("inject_mode", "clamped_norm_preserving")))
+            cast["expert_inject_mode"] = eim
+
+        # Optional route binding or new route append
+        route_action: Dict[str, Any] = {"type": "expert_only"}
+        if spec.bind_route is not None:
+            r_idx = route_names.index(spec.bind_route)
+            for p_idx in norm_phases:
+                route_map[r_idx][p_idx] = new_e_idx
+            route_action = {
+                "type": "bind_route",
+                "route_name": spec.bind_route,
+                "route_index": r_idx,
+                "phases": list(norm_phases),
+            }
+        elif spec.route_name is not None:
+            rname = str(spec.route_name).strip()
+            rw_cur, rw_dtype = out_tensors["router.w"]
+            if rw_dtype != HATS_DTYPE_F32:
+                raise ValueError(f"Base router.w must be F32 to add a route, got {HATS_DTYPE_NAMES.get(rw_dtype)}")
+            assert spec.router_weight is not None
+            rw_row = _reshape_router_row(
+                spec.router_weight,
+                router_layout=router_layout,
+                hc_streams=hc,
+                hidden_size=D,
+                label=f"{rname}.router.w",
+            )
+            out_tensors["router.w"] = (
+                np.ascontiguousarray(np.concatenate([rw_cur, rw_row], axis=0), dtype=np.float32),
+                rw_dtype,
+            )
+            router_bias.append(round(float(spec.router_bias), 6))
+            route_names.append(rname)
+            new_rmap_row = [new_e_idx if p in norm_phases else -1 for p in (0, 1, 2)]
+            route_map.append(new_rmap_row)
+            if isinstance(cast.get("ttc_route_n"), list):
+                cast["ttc_route_n"] = list(cast["ttc_route_n"]) + [int(spec.ttc_n)]
+            new_r_idx = R
+            R += 1
+            cast["n_routes"] = R
+            cast["route_names"] = list(route_names)
+            cast["router_bias"] = list(router_bias)
+            route_action = {
+                "type": "add_route",
+                "route_name": rname,
+                "route_index": new_r_idx,
+                "phases": list(norm_phases),
+                "ttc_n": int(spec.ttc_n),
+            }
+
+        cast["route_map"] = route_map
+        added_log.append(
+            {
+                "name": ename,
+                "expert_index": new_e_idx,
+                "base_artifact_version": bundle.header.artifact_version,
+                "base_sha256": bundle.footer.sha256_hex,
+                "match_layer_norms": bool(spec.match_layer_norms),
+                "route_action": route_action,
+            }
+        )
+
+    manifest["added_experts"] = added_log
+
+    target_ver = (
+        int(artifact_version) if artifact_version is not None else int(bundle.header.artifact_version) + 1
+    )
+    if target_ver < 1 or target_ver > 0xFFFFFFFF:
+        raise ValueError(f"artifact_version must be in [1, 2^32-1], got {target_ver}")
+
+    if out_path is None:
+        target = bump_version_filename(src_path, new_version=target_ver, default_ext=".hats")
+    else:
+        target = Path(out_path)
+        if target.is_dir():
+            target = target / canonical_hats_filename(src_path.name, version=target_ver)
+
+    written = write_hats(
+        target,
+        manifest,
+        out_tensors,
+        artifact_version=target_ver,
+        artifact_semver=artifact_semver,
+    )
+    if verify:
+        verify_hats(
+            written,
+            expected_artifact_version=target_ver,
+            check_filename_version=(out_path is None),
+        )
+    return written
+
+
+def add_expert_to_hats(
+    base_hats_path: str | Path,
+    expert: ExpertSpec,
+    out_path: Optional[str | Path] = None,
+    *,
+    artifact_version: Optional[int] = None,
+    artifact_semver: Optional[str] = None,
+    verify: bool = True,
+) -> Path:
+    """Append a single new expert into an existing CAST ``.hats`` bundle (add-only)."""
+    return add_experts_to_hats(
+        base_hats_path,
+        [expert],
+        out_path=out_path,
+        artifact_version=artifact_version,
+        artifact_semver=artifact_semver,
+        verify=verify,
+    )

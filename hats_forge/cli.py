@@ -14,8 +14,10 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence,
 
 from hats_forge import __version__
 from hats_forge.hats_format import (
+    add_experts_to_hats,
     convert_gguf_json_to_hats,
     inspect_hats,
+    load_expert_spec_from_file,
     verify_hats,
 )
 from hats_forge.omni_format import (
@@ -745,6 +747,107 @@ def build_inspect_hats_parser() -> argparse.ArgumentParser:
     return p
 
 
+def build_add_expert_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="hats-forge add-expert",
+        description=(
+            "Add-only insertion of one or more new experts into an existing CAST .hats v1.0 bundle "
+            "without regenerating existing experts."
+        ),
+    )
+    p.add_argument("base_hats", help="Existing CAST .hats v1.0 bundle to extend (left untouched).")
+    p.add_argument(
+        "--expert-file",
+        default=None,
+        help="Single expert source file (.npz, .hats, or .gguf) containing direction.<l> tensors.",
+    )
+    p.add_argument(
+        "--name",
+        default=None,
+        help="Name for the inserted expert when using --expert-file (defaults to source expert/file stem).",
+    )
+    p.add_argument(
+        "--source-expert",
+        default=None,
+        help="Optional expert name or 0-based index to extract when --expert-file is a multi-expert .hats/.gguf.",
+    )
+    p.add_argument(
+        "--expert",
+        action="append",
+        default=[],
+        help="Batch add-only expert spec as NAME=PATH or PATH (.npz/.hats/.gguf). Repeatable.",
+    )
+    p.add_argument(
+        "--target-cos",
+        default=None,
+        help="Optional expert target cosine scalar (e.g. '0.18') or comma-separated per-layer values.",
+    )
+    p.add_argument(
+        "--bind-route",
+        default=None,
+        help="Optional existing route name in base_hats whose phase slots should bind to the new expert (single expert mode).",
+    )
+    p.add_argument(
+        "--route-name",
+        default=None,
+        help="Optional new route name to append (mutually exclusive with --bind-route; requires router weight).",
+    )
+    p.add_argument(
+        "--phases",
+        default="all",
+        help="Active phases when using --bind-route or --route-name: 'all' or CSV of early,think_late,output (default: all).",
+    )
+    p.add_argument(
+        "--router-weight",
+        default=None,
+        help="Optional .npy file containing the new route's router weight vector when using --route-name.",
+    )
+    p.add_argument(
+        "--router-bias",
+        type=float,
+        default=None,
+        help="Optional scalar router bias when using --route-name (default: 0.0 or router.bias from .npz).",
+    )
+    p.add_argument(
+        "--ttc-n",
+        type=int,
+        default=1,
+        help="TTC branch count appended to ttc_route_n when using --route-name (default: 1).",
+    )
+    p.add_argument(
+        "--match-layer-norms",
+        action="store_true",
+        help="Rescale each layer's inserted direction to match the base bundle's per-layer step norm.",
+    )
+    p.add_argument(
+        "-o",
+        "--out",
+        default=None,
+        help="Output .hats path or directory (defaults to bumped sibling <stem>-v<N+1>.hats).",
+    )
+    p.add_argument(
+        "--version",
+        "--artifact-version",
+        dest="artifact_version",
+        type=int,
+        default=None,
+        help="Explicit monotonic artifact version N >= 1 (default: base version + 1).",
+    )
+    p.add_argument("--semver", dest="artifact_semver", default=None, help="Optional updated semantic version string.")
+    p.add_argument("--no-verify", action="store_true", help="Skip round-trip verification after writing.")
+    return p
+
+
+def _parse_target_cos_arg(val: Optional[str]) -> Optional[float | List[float]]:
+    if val is None:
+        return None
+    parts = [p.strip() for p in val.split(",") if p.strip()]
+    if not parts:
+        raise ValueError(f"Invalid --target-cos value: {val!r}")
+    nums = [float(p) for p in parts]
+    return nums[0] if len(nums) == 1 else nums
+
+
 def build_pack_omni_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="hats-forge pack-omni",
@@ -921,6 +1024,81 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         iargs = build_inspect_hats_parser().parse_args(arg_list[1:])
         info = inspect_hats(iargs.hats_file, verify=not bool(iargs.no_verify))
         print(json.dumps(info, indent=2))
+        return 0
+
+    if subcmd == "add-expert":
+        import numpy as np
+
+        aargs = build_add_expert_parser().parse_args(arg_list[1:])
+        if aargs.expert_file and aargs.expert:
+            raise ValueError("Specify either --expert-file (single) or --expert NAME=PATH (batch), not both")
+        if not aargs.expert_file and not aargs.expert:
+            raise ValueError("add-expert requires either --expert-file PATH or at least one --expert NAME=PATH")
+
+        parsed_tcos = _parse_target_cos_arg(aargs.target_cos)
+        specs = []
+        if aargs.expert_file:
+            rw_arr = np.load(aargs.router_weight, allow_pickle=False) if aargs.router_weight else None
+            specs.append(
+                load_expert_spec_from_file(
+                    aargs.expert_file,
+                    name=aargs.name,
+                    source_expert=aargs.source_expert,
+                    target_cos=parsed_tcos,
+                    bind_route=aargs.bind_route,
+                    route_name=aargs.route_name,
+                    phases=aargs.phases,
+                    router_weight=rw_arr,
+                    router_bias=aargs.router_bias,
+                    ttc_n=int(aargs.ttc_n),
+                    match_layer_norms=bool(aargs.match_layer_norms),
+                )
+            )
+        else:
+            if aargs.bind_route or aargs.route_name or aargs.router_weight:
+                raise ValueError(
+                    "--bind-route, --route-name, and --router-weight apply only to single-expert --expert-file mode"
+                )
+            for item in aargs.expert:
+                if "=" in item:
+                    ename, epath = item.split("=", 1)
+                    ename = ename.strip()
+                    epath = epath.strip()
+                    if not ename or not epath:
+                        raise ValueError(f"Invalid --expert specification {item!r}; expected NAME=PATH")
+                else:
+                    ename = None
+                    epath = item.strip()
+                specs.append(
+                    load_expert_spec_from_file(
+                        epath,
+                        name=ename,
+                        source_expert=aargs.source_expert,
+                        target_cos=parsed_tcos,
+                        match_layer_norms=bool(aargs.match_layer_norms),
+                    )
+                )
+
+        written = add_experts_to_hats(
+            aargs.base_hats,
+            specs,
+            out_path=aargs.out,
+            artifact_version=aargs.artifact_version,
+            artifact_semver=aargs.artifact_semver,
+            verify=not bool(aargs.no_verify),
+        )
+        info = inspect_hats(written, verify=not bool(aargs.no_verify))
+        print(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "hats_path": str(written),
+                    "added_experts": [s.name for s in specs],
+                    "summary": info,
+                },
+                indent=2,
+            )
+        )
         return 0
 
     if subcmd == "pack-omni":
